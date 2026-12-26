@@ -369,4 +369,9 @@ def solve_into(p: Program, args: FloatArray, out: FloatArray, w: Workspace) -> i
             out[i] = grid_value(out[i], p.scales[i, 0], p.scales[i, 1])
             if not math.isfinite(out[i]):
                 return NUMERICAL
+        elif p.units[i] != 1.0:
+            scaled = out[i]
+            out[i] = scaled / p.units[i]
+            if not math.isfinite(out[i]) or (scaled != 0.0 and out[i] == 0.0):
+                return NUMERICAL
     return OK

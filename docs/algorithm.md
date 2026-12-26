@@ -5,7 +5,7 @@ The [structure check](api-reference.md#supported-models) ensures that a single o
 
 ## What the compiler checks
 
-Let `qᵢ = xᵢ` for a continuous variable and `qᵢ = xᵢ / stepᵢ` for a discrete variable.
+Let `qᵢ = dᵢ xᵢ` for a continuous variable (positive, compile-time coordinate scale `dᵢ`; 1 for an independent variable) and `qᵢ = xᵢ / stepᵢ` for a discrete variable.
 An integer variable has step 1.
 After substitution of the fixed parameters, each objective must be a sum of costs on individual coordinates and a cost on one shared sum, such as `x + y - z`.
 
@@ -39,7 +39,16 @@ An equality is processed in both directions.
 For example, bounding `x + y - w` above and below under all independent scalings gives an upper bound on `x + y` and an upper bound on `w`.
 
 After these transformations the compiler takes a row with the most variables as the candidate shared sum.
-All its nonzero coefficients must have equal magnitude after scaling by the grid steps.
+For a discrete shared sum, all its nonzero coefficients must have equal magnitude after scaling by the grid steps.
+For a continuous shared sum, factor each row into a common scalar expression and signed static magnitudes.
+Choose a representable positive scale for each participating coordinate, and certify proportionality on each row's support using exact ratios at compilation.
+Do not infer proportionality by evaluating at a particular set of inputs.
+Substitute `qᵢ = dᵢ xᵢ`: multiply both endpoints by `dᵢ` and divide the coefficients of each unary bound and cost at every priority by `dᵢ`.
+Each coupled row now uses the existing signed unit direction.
+The transformation is a bijection preserving the objective tuple and all feasibility constraints in exact arithmetic.
+The compiler keeps validation of active original scalar operations; it detects nonfinite or lost nonzero coefficients, bounds and recovered values under the numerical contract.
+Return `xᵢ = qᵢ / dᵢ` after solving.
+This adds only constant work per bound, nonzero coefficient and output coordinate, leaving the allocation and ranking phases and their solve-time complexity unchanged.
 The first participating coordinate gets a positive sign.
 Every other multivariable row must match this direction up to a common scalar factor or bound a valid group subtotal.
 The factor may depend on parameters, change sign or become zero.

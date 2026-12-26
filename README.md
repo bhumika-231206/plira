@@ -12,7 +12,7 @@ PLiRA solves this [special case of the resource allocation problem (RAP)](#which
 | Bounded continuous variables | Supported | Unsupported as written |
 | --- | --- | --- |
 | Cost | `3*x + abs(y - 4)` | `3*x + (y - 4)**2` |
-| Limit | `x + y <= 10` | `2*x + 3*y <= 10` |
+| Limit | `2*x + 3*y <= 10` | `2*x + 3*y <= 10` together with `x + y <= 5` |
 | Subtotals given `a + b + c + d == 8` | `a + b <= 5`, `c + d <= 5` | `a + b <= 5`, `b + c <= 5` |
 
 ## Performance
@@ -103,8 +103,8 @@ If no order satisfies the hard constraints, `solve()` raises [`pla.SolveError`](
 If a constraint or penalty (`abs` or `pla.relu`) still involves multiple variables, these rules apply.
 
 1. At least one constraint or penalty must contain the full sum. Every penalty involving several variables must use that sum up to scale and offset.
-2. Limits on disjoint subtotals must preserve the relative signs. Given `x + y - z`, you can limit `x - z` but cannot switch to `x + z`.
-3. Variables in the sum must be all continuous or all discrete. Continuous variables need coefficients of equal magnitude. For discrete variables, one step in each must change the sum by the same absolute amount. In `x + 2*y`, steps of 0.5 for `x` and 0.25 for `y` both contribute 0.5.
+2. Limits on disjoint subtotals must preserve the relative signs and coefficient proportions. Given `x + y - z`, you can limit `x - z` but cannot switch to `x + z`.
+3. Variables in the sum must be all continuous or all discrete. Continuous variables can have different fixed conversion factors, for example `2*x + 3*y`, if every coupled row is proportional to the same direction on its support. For discrete variables, one step in each must change the sum by the same absolute amount. In `x + 2*y`, steps of 0.5 for `x` and 0.25 for `y` both contribute 0.5.
 
 Independent variables may mix types and steps.
 `m.compile()` raises `pla.UnsupportedModel` for [incompatible sums or steps](docs/api-reference.md#supported-models). There is no fallback solver.
@@ -121,7 +121,7 @@ Use `m.minimize(0)` in rows that specify only constraints.
 | A cost of `abs(x + y + z - 8)` | Limit `x + y <= 4` | Add the penalty `pla.relu(x + y - 4)` |
 | A limit of `x + y <= 10` | Add `x + y >= 4` | Add `y + z <= 10` |
 | Group limits `a + b <= 5` and `c + d <= 6` | Add `a + b + c + d <= 11` | Leave out the shared total |
-| A weighted difference as the cost | `abs(2*x - 2*y)` | `abs(2*x - 3*y)` |
+| A cost of `abs(2*x - 3*y)` | Add `pla.relu(4*x - 6*y - 1)` | Add `abs(x - y)` |
 | A cost of `abs(x + 2*y - 6)` | `step=0.5` for `x`, `step=0.25` for `y` | `step=0.5` for both |
 | `x + y == 5` with integer `x` | Integer `y` | Continuous `y` |
 

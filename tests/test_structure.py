@@ -120,7 +120,7 @@ def test_failed_compilation_preserves_an_existing_solver():
     m.minimize(y - x)
     solver = m.compile()
     assert solver.solve()[x, y] == (2, 0)
-    m.constraint(x + 2*y <= 2)
+    m.constraint(x + 2*y <= 2, x + y <= 1)
     with pytest.raises(UnsupportedModel):
         m.compile()
     assert solver.solve()[x, y] == (2, 0)

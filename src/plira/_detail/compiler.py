@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
+from math import gcd, lcm
 from typing import TypeAlias
 
 import numpy as np
@@ -188,6 +189,133 @@ def _signature(
     return signs, common
 
 
+def _static_factor(tape: Tape, ref: int) -> tuple[int, Fraction]:
+    """Peel exact compile-time scalar factors, leaving the symbolic DAG reference.
+
+    Do not distribute over sums or compare values at a trial input. Fractions
+    compare the stored float coefficients exactly, including adjacent floats.
+    """
+    scale = Fraction(1)
+    while not tape.fixed(ref):
+        kind, a, b = tape.ops[ref]
+        if kind == op.NEG:
+            scale = -scale
+            ref = a
+        elif kind == op.MUL and tape.fixed(a):
+            scale *= Fraction.from_float(tape.values[a])
+            ref = b
+        elif kind == op.MUL and tape.fixed(b):
+            scale *= Fraction.from_float(tape.values[b])
+            ref = a
+        elif kind == op.DIV and tape.fixed(b) and tape.values[b] != 0:
+            scale /= Fraction.from_float(tape.values[b])
+            ref = a
+        elif kind == op.POS:
+            # Robust expansion takes the positive part BEFORE changing units.
+            # pos(d*f) = abs(d)*pos(sign(d)*f) for fixed nonzero d.
+            key, inner = _static_factor(tape, a)
+            if inner < 0:
+                key = tape.apply(op.NEG, key)
+            return tape.apply(op.POS, key), scale * abs(inner)
+        else:
+            return ref, scale
+    return 1, scale * Fraction.from_float(tape.values[ref])
+
+
+@dataclass
+class Direction:
+    signs: dict[int, int]
+    factor: int
+    magnitudes: dict[int, Fraction] | None = None
+
+
+def _continuous_signature(
+    coefficients: dict[int, int], tape: Tape, name: str,
+) -> Direction:
+    """Certify coefficients c_i = common symbolic factor * signed static scale."""
+    signs: dict[int, int] = {}
+    magnitudes: dict[int, Fraction] = {}
+    common = None
+    for i, ref in coefficients.items():
+        key, scale = _static_factor(tape, ref)
+        if scale == 0:
+            raise op.UnsupportedModel(f"lost nonzero coefficient in {name}")
+        if common is not None and key != common:
+            raise op.UnsupportedModel(f"uncertified coefficient proportions in {name}")
+        common = key
+        signs[i] = 1 if scale > 0 else -1
+        magnitudes[i] = abs(scale)
+    assert common is not None
+    if signs[min(signs)] < 0:
+        signs = {i: -v for i, v in signs.items()}
+        common = tape.apply(op.NEG, common)
+    return Direction(signs, common, magnitudes)
+
+
+def _finite_scale(value: Fraction) -> float:
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise op.UnsupportedModel("coordinate scale outside float64 range") from exc
+    if result == 0 or not np.isfinite(result):
+        raise op.UnsupportedModel("coordinate scale outside float64 range")
+    return result
+
+
+def _continuous_units(magnitudes: dict[int, Fraction]) -> dict[int, Fraction]:
+    """Choose an exactly representable positive direction (up to a common factor)."""
+    if len(set(magnitudes.values())) == 1:
+        return dict.fromkeys(magnitudes, Fraction(1))
+    # Fixed float coefficients already supply exact scales. For symbolic
+    # divisions such as a/3 and a/2, clear common denominators first.
+    try:
+        if all(Fraction.from_float(_finite_scale(v)) == v for v in magnitudes.values()):
+            return magnitudes
+    except op.UnsupportedModel:
+        pass
+    denominator = lcm(*(v.denominator for v in magnitudes.values()))
+    integers = {i: int(v * denominator) for i, v in magnitudes.items()}
+    divisor = gcd(*integers.values())
+    primitive = {i: v // divisor for i, v in integers.items()}
+    # A common power of two can put the primitive direction in float64
+    # range without changing any ratio. An odd significand wider than 53
+    # bits cannot be represented by any common rescaling of coprime integers.
+    min_shift, max_shift = -1074, 1023
+    for v in primitive.values():
+        trailing = (v & -v).bit_length() - 1
+        if v.bit_length() - trailing > 53:
+            raise op.UnsupportedModel("continuous direction has no representable static scales")
+        min_shift = max(min_shift, -1074 - trailing)
+        max_shift = min(max_shift, 1024 - v.bit_length())
+    if min_shift > max_shift:
+        raise op.UnsupportedModel("continuous direction has no representable static scales")
+    shift = min(max(0, min_shift), max_shift)
+    return {i: Fraction(v) * Fraction(2)**shift for i, v in primitive.items()}
+
+
+def _continuous_factor(
+    signature: Direction, scales: dict[int, Fraction], tape: Tape, name: str,
+) -> int:
+    assert signature.magnitudes is not None
+    ratios = {magnitude / scales[i] for i, magnitude in signature.magnitudes.items()}
+    if len(ratios) != 1:
+        raise op.UnsupportedModel(f"incompatible coefficient proportions in {name}")
+    ratio = _finite_scale(ratios.pop())
+    return tape.apply(op.MUL, signature.factor, tape.const(ratio))
+
+
+def _coordinate_coefficient(tape: Tape, ref: int, unit: float, discrete: bool) -> int:
+    if discrete:
+        return _scaled(tape, ref, unit)
+    if unit == 1.0:
+        return ref
+    try:
+        # Divide directly: forming 1/unit can overflow even if ref/unit is safe.
+        return tape.apply(op.DIV, ref, tape.const(unit))
+    except ValueError as exc:
+        raise op.UnsupportedModel("coefficient overflow or underflow after coordinate scaling") from exc
+
+
 def _format_variables(indices: Iterable[int], names: list[str]) -> str:
     return ", ".join(repr(names[i]) for i in sorted(indices))
 
@@ -197,18 +325,28 @@ def _certify(
 ) -> tuple[IntArray, IntArray, IntArray, FloatArray, FloatArray, BoolArray]:
     """Recognize one shared sum plus bounds on disjoint parts of that sum."""
     n = len(model._variables)
-    directions = {}
+    directions: dict[int, Direction] = {}
     kind = {op.HARD: "constraint", op.ABS: "abs penalty", op.HINGE: "relu penalty"}
     for j, row in enumerate(rows):
         if len(row.coefficients) < 2:
             continue
         name = f"{kind[row.kind]} on ({_format_variables(row.coefficients, model._variables)})"
-        row_signs, coef = _signature(row.coefficients, units, tape, name)
-        if len({bool(discrete[i]) for i in row_signs}) > 1:
+        types = {bool(discrete[i]) for i in row.coefficients}
+        if len(types) > 1:
             raise op.UnsupportedModel(f"mixed discrete and continuous variables in {name}")
-        directions[j] = row_signs, coef
+        if True in types:
+            row_signs, coef = _signature(row.coefficients, units, tape, name)
+            directions[j] = Direction(row_signs, coef)
+        else:
+            directions[j] = _continuous_signature(row.coefficients, tape, name)
 
-    direction = max((d for d, _ in directions.values()), key=len, default={})
+    full = max(directions.values(), key=lambda d: len(d.signs), default=Direction({}, 1))
+    direction = full.signs
+    continuous_scales: dict[int, Fraction] = {}
+    if full.magnitudes is not None:
+        continuous_scales = _continuous_units(full.magnitudes)
+        for i, magnitude in continuous_scales.items():
+            units[i] = _finite_scale(magnitude)
     signs = np.zeros(n, dtype=np.int64)
     groups = np.full(n, -1, dtype=np.int64)
     if direction:
@@ -218,7 +356,13 @@ def _certify(
 
     subtotals: dict[frozenset[int], int] = {}
     axes = {}
-    for j, (d, coef) in directions.items():
+    for j, signature in directions.items():
+        d, coef = signature.signs, signature.factor
+        if signature.magnitudes is not None and d.keys() <= direction.keys():
+            coef = _continuous_factor(
+                signature, continuous_scales, tape,
+                f"{kind[rows[j].kind]} on ({_format_variables(d, model._variables)})",
+            )
         if d == direction:
             # The auxiliary coordinate is minus the signed sum.
             axes[j] = n, tape.apply(op.NEG, coef)
@@ -276,7 +420,7 @@ def _certify(
             i, ref = axes[j]
         elif row.coefficients:
             i, ref = next(iter(row.coefficients.items()))
-            ref = _scaled(tape, ref, units[i])
+            ref = _coordinate_coefficient(tape, ref, units[i], bool(discrete[i]))
             if signs[i] < 0:
                 ref = tape.apply(op.NEG, ref)
         else:
@@ -291,14 +435,15 @@ def _certify(
 
 
 def _costs(
-    objectives: list[Row], rows: list[Row], table: IntArray, units: FloatArray, tape: Tape, n: int
+    objectives: list[Row], rows: list[Row], table: IntArray, units: FloatArray,
+    discrete: BoolArray, tape: Tape, n: int,
 ) -> tuple[IntArray, IntArray, IntArray]:
     # Allocate a slot for each (axis, priority) that can have nonzero slope.
     # Retaining at least one per axis simplifies the single-objective kernel.
     costs: list[dict[int, int]] = [dict() for _ in range(n + 1)]
     for level, objective in enumerate(objectives):
         for i, ref in objective.coefficients.items():
-            costs[i][level] = _scaled(tape, ref, units[i])
+            costs[i][level] = _coordinate_coefficient(tape, ref, units[i], bool(discrete[i]))
     for j, row in enumerate(rows):
         axis = table[j, 1]
         if row.kind != op.HARD and axis >= 0:
@@ -334,12 +479,13 @@ def _scale(value: float) -> tuple[float, float]:
 
 
 def _prune(
-    tape: Tape, bounds: IntArray, linear: IntArray, table: IntArray, offsets: list[int]
+    tape: Tape, bounds: IntArray, linear: IntArray, table: IntArray, offsets: list[int],
+    checked_coefficients: list[int],
 ) -> tuple[IntArray, FloatArray]:
     """Keep only scalar operations used by this model, in topological order."""
     roots = [bounds, linear, table[:, 2:6]]
     live = np.zeros(len(tape.ops), dtype=bool)
-    live[[0, 1, *offsets]] = True
+    live[[0, 1, *offsets, *checked_coefficients]] = True
     for array in roots:
         live[array] = True
     for i in range(len(tape.ops) - 1, -1, -1):
@@ -366,9 +512,23 @@ def compile_model(model: Model, fixed: Mapping[str, Number]) -> Solver:
     units = np.array([s if s is not None else 1.0 for s in model._steps] + [1.0])
     bounds = np.array(bound_refs, dtype=np.int64)
     signs, groups, table, ratios, units, discrete = _certify(rows, model, tape, units, discrete)
-    linear, starts, priorities = _costs(objectives, rows, table, units, tape, n)
+    # Continuous coordinates are u_i = d_i*x_i; discrete units are still steps.
+    # Compile both endpoints on the same scale before the existing sign reflection.
+    for i in range(n):
+        if not discrete[i] and units[i] != 1:
+            scale = tape.const(units[i])
+            for side in range(2):
+                bounds[i, side] = tape.apply(op.MUL, int(bounds[i, side]), scale)
+    linear, starts, priorities = _costs(objectives, rows, table, units, discrete, tape, n)
     offsets = [obj.offset for obj in objectives]
-    ops, constants = _prune(tape, bounds, linear, table, offsets)
+    # Factoring out static scales must not hide invalid arithmetic in the
+    # original dynamic coefficients (e.g. 2*a overflowing at solve time).
+    checked = [
+        ref for row in rows if len(row.coefficients) > 1
+        and not discrete[next(iter(row.coefficients))]
+        for ref in row.coefficients.values()
+    ]
+    ops, constants = _prune(tape, bounds, linear, table, offsets, checked)
     if np.any((ops[:, 0] == op.DIV) & (ops[:, 2] == 0)):
         raise ZeroDivisionError("division by a fixed zero parameter")
     scales = np.array([_scale(v) for v in units])

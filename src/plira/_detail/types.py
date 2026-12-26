@@ -82,6 +82,7 @@ class Program(NamedTuple):
     bounds: NDArray[np.int64]
     linear: NDArray[np.int64]
     signs: NDArray[np.int64]
+    # Discrete model step or continuous coordinate factor d in u=d*x.
     # Variables, minus the shared sum, then any additional bounded subtotals.
     units: NDArray[np.float64]
     discrete: NDArray[np.bool_]

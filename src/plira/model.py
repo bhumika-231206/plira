@@ -506,13 +506,14 @@ class Model:
         Notes
         -----
         To check the structure, substitute `x = step * k` for
-        each stepped variable. Keep continuous variables in model units.
+        each stepped variable. For a continuous shared sum, substitute
+        `q = d*x` with positive scales certified at compile time.
         Single-variable penalties and constraints are allowed. All
-        multivariable penalty arguments must use one common sum, with
-        each coefficient equal to +1 or -1, up to an overall factor
-        and an offset. The sum must contain only tick counts or only
-        continuous variables. Multivariable constraints may bound the
-        same sum and disjoint subtotals with matching signs. If there
+        multivariable penalty arguments must use one common signed sum
+        in these coordinates, up to an overall factor and an offset.
+        The sum must contain only tick counts or only continuous
+        variables. Multivariable constraints may bound the same sum
+        and disjoint subtotals with matching signs and proportions. If there
         are any multivariable constraints or penalties, one of them
         must contain the full sum. Linear objective terms are unrestricted.
 

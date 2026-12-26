@@ -208,12 +208,13 @@ The following rules apply across all priorities together.
 2. In a robust inequality replace each combined coefficient by `max(0, c[i])`.
    Check the resulting inequality at the proposed values.
 3. For each stepped variable substitute `x[i] = step[i] * k[i]` and use the integer `k[i]` as its coordinate.
-   Continuous variables keep their model units.
+   For continuous variables in a shared sum, use coordinates `q[i] = d[i] * x[i]` with finite, strictly positive scales `d[i]` certified at compilation.
+   Uncoupled continuous variables keep their model units; all solutions are returned in model units.
 4. Linear objective terms, single-coordinate penalties and single-coordinate bounds require no shared sum.
    Independent variables may use different grids or be continuous.
 5. Every remaining multivariable penalty must use one common sum `z = sum(s[i] * q[i])`, up to a scalar factor and an offset.
    Here `q[i]` are the participating coordinates, each sign `s[i]` is `+1` or `-1`, and all participants are continuous or all are discrete.
-6. Multivariable constraints may bound `z` or a subtotal over a subset of its coordinates with the same relative signs.
+6. Multivariable constraints may bound `z` or a subtotal over a subset of its coordinates with the same relative signs and coefficient proportions.
    Distinct proper subsets must be disjoint.
    Several bounds on one subset are allowed.
    Whenever any row involves multiple coordinates, at least one penalty argument or constraint must contain the entire shared sum.
@@ -221,17 +222,25 @@ The following rules apply across all priorities together.
 For instance, a penalty on `x + y - w` allows a hard bound on `x + y`.
 A second penalty on `x + y` would introduce a different sum.
 The expression `x + 2*y` has equal coefficients in grid coordinates when the steps are 0.02 and 0.01 respectively.
+For continuous variables, `2*x + 3*y` is a valid shared sum, and `4*x + 6*y` uses the same direction.
+A bound on `x + y` uses a different direction and is not supported in the same model.
+The unequal coefficients `2*x + 3*y` still require equal impact per step for discrete variables.
 
 ### Symbolic coefficients
 
-The magnitude of the scaled coefficient must be common to every coordinate in one multivariable row.
-Different rows may have different factors.
+For a discrete shared sum, the magnitude of the grid-scaled coefficient must be common to every coordinate in a multivariable row.
+For a continuous shared sum, each multivariable row must have coefficients proportional to one compile-time direction on its support.
+The compiler extracts the static magnitudes from a row containing the full sum, after robust expansion, and checks exact ratios of compiled float64 constants rather than approximately equal ratios.
+It must be possible to choose finite, strictly positive float64 coordinate scales representing that direction.
+Different rows may have different common factors.
 Each factor may depend on parameters and may change sign or become zero at solve time.
 Equality at a particular set of runtime inputs is insufficient.
+For instance, `a*(2*x + 3*y)` has a static direction when `a` is a runtime parameter; `a*x + b*y` does not have a certified direction unless the compiler can establish the coefficient ratio (for instance, by fixing both inputs).
 
 The guaranteed simplifications are constant evaluation, multiplication by zero or one, addition of zero, division by one, negation by a factor of −1, cancellation of opposite terms and double negation.
 Identical scalar expressions and swapped operands of the same addition or multiplication match.
 Compare the remaining coefficient expressions up to an overall sign after applying the grid scales.
+For continuous rows, a common symbolic factor may also be separated from fixed multipliers and divisors, including the positive part introduced by robust expansion.
 No other algebraic rewriting is required.
 For example, `2*a*(x+y)` has a common factor.
 For an unfixed `a`, `(2*a)*x + (a+a)*y` may raise `pla.UnsupportedModel`.
@@ -277,7 +286,7 @@ For example, consider `gate*abs(x/p - 2) - x` with `0 <= x <= 5`.
 
 | Exception | Condition |
 | --- | --- |
-| `pla.UnsupportedModel` | Unsupported structure or an unrepresentable fixed coefficient after grid scaling. |
+| `pla.UnsupportedModel` | Unsupported structure, an unrepresentable continuous direction or an unrepresentable fixed coefficient after grid or coordinate scaling. |
 | `ValueError` | Missing variable or objective, unknown parameter, invalid fixed value, negative fixed penalty weight or invalid robust lower bound. |
 | `TypeError` | Non-real fixed input, non-affine comparison or non-affine argument of a decision-dependent penalty. |
 | `ZeroDivisionError` | A required divisor is fixed at zero. |
@@ -382,7 +391,7 @@ All calculations use float64.
 Intermediate products and quotients must be finite.
 A nonzero coefficient that overflows or underflows to zero during scaling cannot be silently discarded.
 Constant arithmetic outside the supported range raises `ValueError`.
-An unrepresentable fixed grid coefficient raises `pla.UnsupportedModel`.
+An unrepresentable fixed grid coefficient or fixed coefficient after continuous coordinate scaling raises `pla.UnsupportedModel`. A continuous scale must not silently discard a nonzero bound, coefficient or recovered value.
 Numerical failure at solve time raises `pla.SolveError` with status `pla.NUMERICAL`.
 
 ### Grids
