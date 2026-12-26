@@ -239,11 +239,11 @@ def test_extreme_symbolic_direction_can_be_rescaled_exactly():
     m = pla.Model()
     a = m.parameter("a")
     x = m.variable("x", ub=1)
-    y = m.variable("y", ub=0)
+    y = m.variable("y", ub=1)
     # The first static magnitude exceeds float64 range, but a common
     # power-of-two rescaling makes both coordinate scales representable.
     m.constraint(((a*2.**600)*2.**500)*x + a*y <= 2.**99)
-    m.minimize(-x)
+    m.minimize(-x, y)
     assert m.compile().solve(a=2.**-1000)[x, y] == pytest.approx((0.5, 0))
 
 
